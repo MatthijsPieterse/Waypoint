@@ -1,3 +1,6 @@
+# Documentation
+*.md
+
 # Gradle files
 .gradle/
 build/
@@ -32,3 +35,20 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+/local-data/
+/app/src/main/assets/database/*.sqlite
+/app/src/main/assets/database/*.sqlite-*
+
+# Local investigation and repair-session artifacts
+/tools/
+/test-temp-run/
+/device-evidence/
+/device-*.png
+/device-*.xml
+/device-*.logcat
+/restart-*.xml
+/samsung-*.logcat
+/waypoint-crash.txt
+__pycache__/
+*.pyc

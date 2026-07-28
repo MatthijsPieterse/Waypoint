@@ -1,0 +1,8 @@
+{
+  "version": 8,
+  "name": "Waypoint local inspection style",
+  "sources": {},
+  "layers": [
+    { "id": "background", "type": "background", "paint": { "background-color": "#edf2f3" } }
+  ]
+}
