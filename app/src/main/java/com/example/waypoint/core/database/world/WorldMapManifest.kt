@@ -24,7 +24,7 @@ sealed interface WorldMapManifest {
         override val pmtiles: ArtifactIdentity, override val runtimeSqlite: ArtifactIdentity,
         override val validationStatus: String, override val minimumZoom: Int, override val maximumZoom: Int,
         override val layers: Set<String>, override val layerRanges: Map<String, IntRange>,
-        val schemaName: String, val bounds: List<Double>, val layerContract: ArtifactIdentity?, val attribution: Map<String, String>,
+        val schemaName: String, val bounds: List<Double>, val layerContract: ArtifactIdentity?, val attribution: Map<String, String>, val consumerCompatibilityVersion: Int?, val semanticArtifactVersion: String?, val semanticSchemaVersion: Int?, val semanticApplicationId: Int?, val pmtilesVersion: Int?,
     ) : WorldMapManifest { override val formatVersion = 4 }
 
     data class ArtifactIdentity(val filename: String, val bytes: Long, val sha256: String)
@@ -74,16 +74,17 @@ sealed interface WorldMapManifest {
             val schema = objectBody(text, "basemap_schema") ?: throw WorldDatabaseException("Format-4 manifest is missing basemap_schema.")
             val layers = stringArray(schema, "emitted_layers")
             val ranges = ranges(objectBody(schema,"per_layer_zoom_ranges") ?: "")
-            val bounds = Regex("\\\"bounds\\\"\\s*:\\s*\\[([^]]+)]").find(pm)?.groupValues?.get(1)?.split(',')?.mapNotNull { it.trim().toDoubleOrNull() } ?: emptyList()
+            val bounds = Regex("\\\"bounds\\\"\\s*:\\s*\\[([^]]+)]").find(objectBody(text, "package") ?: pm)?.groupValues?.get(1)?.split(',')?.mapNotNull { it.trim().toDoubleOrNull() } ?: emptyList()
             val contract = objectBody(schema,"layer_contract")?.let(::identity)
             val attribution = objectBody(text,"attribution")?.let { body -> Regex("\\\"([^\\\"]+)\\\"\\s*:\\s*\\\"([^\\\"]*)\\\"").findAll(body).associate { it.groupValues[1] to it.groupValues[2] } } ?: emptyMap()
-            return V4(identity(pm), identity(db), value(text,"validation_status") ?: "", (number(pm,"minimum_zoom") ?: 0).toInt(), (number(pm,"maximum_zoom") ?: 14).toInt(), layers, ranges, value(schema,"schema_name") ?: "", bounds, contract, attribution)
+            val databaseSchema = objectBody(text, "database_schema") ?: ""
+            return V4(identity(pm), identity(db), value(text,"validation_status") ?: "", (number(text,"min_zoom") ?: 0).toInt(), (number(text,"max_zoom") ?: 14).toInt(), layers, ranges, value(schema,"schema_name") ?: "", bounds, contract, attribution, number(databaseSchema,"consumer_compatibility_version")?.toInt(), value(db,"database_version"), number(db,"schema_version")?.toInt(), number(db,"application_id")?.toInt(), number(pm,"pmtiles_version")?.toInt())
         }
     }
 }
 
 object WorldMapSetValidator {
-    val openMapTilesLayers = setOf("aerodrome_label", "aeroway", "boundary", "building", "housenumber", "landcover", "landuse", "mountain_peak", "park", "place", "poi", "transportation", "transportation_name", "water", "water_name", "waterway")
+    val openMapTilesLayers = setOf("boundary", "landcover", "park", "place", "transportation", "transportation_name", "water", "water_name", "waterway")
     fun validate(manifestFile: File, pmtilesFile: File, sqliteFile: File): WorldMapManifest {
         val m = WorldMapManifest.parse(manifestFile.readText())
         requireWorld(m.validationStatus == "validated" || m.validationStatus == "validated_with_documented_limitations", "Map manifest has unacceptable validation status.")
@@ -91,18 +92,25 @@ object WorldMapSetValidator {
         // selected slot plus exact size/hash. Final paths must use the declared filenames.
         fun stagedOrFinal(file: File, declared: String) = file.name == declared || file.name.endsWith(".candidate")
         requireWorld(stagedOrFinal(pmtilesFile, m.pmtiles.filename) && stagedOrFinal(sqliteFile, m.runtimeSqlite.filename), "Manifest runtime artifact filename does not match the proposed set.")
-        requireWorld(pmtilesFile.length() == m.pmtiles.bytes && sqliteFile.length() == m.runtimeSqlite.bytes, "Runtime artifact size does not match the manifest.")
-        requireWorld(sha256(pmtilesFile).equals(m.pmtiles.sha256, true) && sha256(sqliteFile).equals(m.runtimeSqlite.sha256, true), "Runtime artifact checksum does not match the manifest.")
-        val magic = pmtilesFile.inputStream().use { it.readNBytes(8) }
+        requireWorld(pmtilesFile.length() == m.pmtiles.bytes, "PMTiles size does not match the manifest.")
+        requireWorld(sqliteFile.length() == m.runtimeSqlite.bytes, "Semantic SQLite size does not match the manifest.")
+        requireWorld(sha256(pmtilesFile).equals(m.pmtiles.sha256, true), "PMTiles checksum does not match the manifest.")
+        requireWorld(sha256(sqliteFile).equals(m.runtimeSqlite.sha256, true), "Semantic SQLite checksum does not match the manifest.")
+        val magic = pmtilesFile.inputStream().use { it.readHeader(8) }
         requireWorld(magic.contentEquals(byteArrayOf(0x50,0x4d,0x54,0x69,0x6c,0x65,0x73,0x03)), "PMTiles v3 header is invalid.")
         when (m) {
             is WorldMapManifest.V3 -> requireWorld(m.layers.containsAll(setOf("nations","admin_regions","settlements")), "Legacy format-3 layer contract is invalid.")
             is WorldMapManifest.V4 -> {
                 requireWorld(m.schemaName == "OpenMapTiles" && m.layers == openMapTilesLayers, "Format-4 OpenMapTiles layer contract is invalid.")
+                requireWorld(m.consumerCompatibilityVersion == 4, "Unsupported manifest consumer_compatibility_version ${m.consumerCompatibilityVersion}. Expected 4.")
+                requireWorld(m.semanticArtifactVersion == SemanticSchemaContracts.ARTIFACT_VERSION, "Unsupported manifest semantic database_version ${m.semanticArtifactVersion}. Expected ${SemanticSchemaContracts.ARTIFACT_VERSION}.")
+                requireWorld(m.semanticSchemaVersion == SemanticSchemaContracts.SQLITE_SCHEMA_VERSION, "Unsupported manifest semantic schema_version ${m.semanticSchemaVersion}. Expected ${SemanticSchemaContracts.SQLITE_SCHEMA_VERSION}.")
+                requireWorld(m.semanticApplicationId == SemanticSchemaContracts.SQLITE_APPLICATION_ID, "Unsupported manifest semantic application_id ${m.semanticApplicationId}. Expected ${SemanticSchemaContracts.SQLITE_APPLICATION_ID}.")
+                requireWorld(m.pmtilesVersion == 3, "Unsupported manifest PMTiles version ${m.pmtilesVersion}. Expected 3.")
                 requireWorld(m.minimumZoom == 0 && m.maximumZoom == 14 && m.bounds.size == 4, "Format-4 PMTiles metadata is invalid.")
                 requireWorld(m.layers.intersect(setOf("nations","admin_regions","settlements","rivers","land_cover")).isEmpty(), "Format-4 must not use the legacy six-layer contract.")
-                requireWorld(m.attribution.containsKey("OpenStreetMap") && m.attribution.containsKey("OpenMapTiles"), "Format-4 required attribution is missing.")
-                WorldDatabaseValidator().validate(sqliteFile, format4 = true, fullIntegrity = true)
+                requireWorld(m.attribution.containsKey("text") && m.attribution.containsKey("license_notes"), "Format-4 required attribution is missing.")
+                WorldDatabaseValidator().validate(sqliteFile, fullIntegrity = true)
             }
         }
         return m

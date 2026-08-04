@@ -1,98 +1,310 @@
 package com.example.waypoint.feature.map
 
+import android.graphics.PointF
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.waypoint.core.database.world.LayerLoadResult
-import com.example.waypoint.core.database.world.SettlementMapFeature
+import com.example.waypoint.core.database.user.GeographicEntityType
+import com.example.waypoint.core.database.user.TravelStatus
+import com.example.waypoint.core.database.world.SemanticEntity
+import com.example.waypoint.core.database.world.SemanticEntityRepository
+import com.example.waypoint.core.database.world.SemanticRef
+import com.example.waypoint.core.database.world.SemanticSearchRanking
 import com.example.waypoint.core.database.world.WorldDatabaseRepository
-import com.example.waypoint.core.database.world.WorldMapFeature
-import com.example.waypoint.core.database.world.WorldMapRepository
-import com.example.waypoint.core.geometry.GeographicBounds
+import com.example.waypoint.core.status.StatusRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.Dispatchers
-import com.example.waypoint.core.geometry.GeoJsonFeature
-import com.example.waypoint.core.geometry.GeoJsonFeatureCollectionWriter
-import com.example.waypoint.core.geometry.GeoJsonGeometry
-import com.example.waypoint.core.geometry.GeoCoordinate
+
+/** A single selection is shared by search, rendered labels, and future entry points. */
+data class SelectedEntity(
+    val entity: SemanticEntity,
+    val fallback: TravelStatus? = null,
+    val effective: TravelStatus? = null,
+    val explanation: String? = null,
+    val note: String? = null,
+    val availableInActivePackage: Boolean = true,
+)
+data class CameraTarget(val latitude: Double, val longitude: Double, val zoom: Double, val bounds: SemanticBounds? = null, val bearing: Double = 0.0, val tilt: Double = 0.0)
+
+/** Activity-scoped camera memory: tab recreation cannot become a cold start. */
+class MapSessionCamera {
+    var current: CameraTarget? = null
+    var userControlled = false
+    var explicitCommandIssued = false
+    var coldLocationRequested = false
+    var coldLocationApplied = false
+    fun update(value: CameraTarget) { current = value }
+}
+
+/** Pure priority contract: an explicit or retained camera always beats foreground location. */
+object InitialCameraPriority {
+    fun select(explicit: CameraTarget?, session: CameraTarget?, restored: CameraTarget?, foreground: CameraTarget?, fallback: CameraTarget): CameraTarget =
+        explicit ?: session ?: restored ?: foreground ?: fallback
+}
 
 data class MapUiState(
-    // Large vector layers start disabled. This is an explicit device-safe inspection mode.
-    val layers: Map<MapLayer, LayerStatus> = MapLayer.entries.associateWith { layer ->
-        LayerStatus(visible = layer in setOf(MapLayer.NATIONS, MapLayer.ADMIN_REGIONS, MapLayer.SETTLEMENTS))
-    },
-    val nationGeoJson: String = EMPTY_FEATURE_COLLECTION,
-    val adminGeoJson: String = EMPTY_FEATURE_COLLECTION,
-    val waterGeoJson: String = EMPTY_FEATURE_COLLECTION,
-    val riverGeoJson: String = EMPTY_FEATURE_COLLECTION,
-    val landcoverGeoJson: String = EMPTY_FEATURE_COLLECTION,
-    val settlementGeoJson: String = EMPTY_FEATURE_COLLECTION,
-    val currentBounds: GeographicBounds = GeographicBounds(-86.0, -57.0, -30.0, 14.0),
-    val selectedDescription: String? = null,
+    val searchQuery: String = "",
+    val searching: Boolean = false,
+    val suggestions: List<SemanticEntity> = emptyList(),
+    val searchError: String? = null,
+    val selected: SelectedEntity? = null,
+    val cameraTarget: CameraTarget? = null,
+    val noteDraft: String = "",
+    val ambiguity: List<SemanticEntity> = emptyList(),
+    val overlays: PersonalOverlayState = PersonalOverlayState(),
 )
 
-class MapViewModel(private val worldDatabaseRepository: WorldDatabaseRepository) : ViewModel() {
-    private val mapRepository = WorldMapRepository(worldDatabaseRepository)
+class MapViewModel(
+    private val worldDatabaseRepository: WorldDatabaseRepository,
+    private val semantic: SemanticEntityRepository,
+    private val statuses: StatusRepository,
+    private val overlays: PersonalOverlayRepository,
+    private val sessionCamera: MapSessionCamera,
+    private val savedStateHandle: SavedStateHandle? = null,
+) : ViewModel() {
     private val _state = MutableStateFlow(MapUiState())
     val state: StateFlow<MapUiState> = _state.asStateFlow()
-    private var viewportJob: Job? = null
+    private var searchJob: Job? = null
+    private var labelJob: Job? = null
+    private val labelResolver = RenderedLabelResolver(semantic)
+    private val mapInteraction = MapInteractionGate()
+    private var searchGeneration = 0L
 
-    fun loadInitial() {
-        // Nations, administrative regions and settlements are supplied by the PMTiles vector
-        // source in MapScreen. Do not decode static SQLite WKB or build GeoJSON on startup.
+    init {
+        restoreSavedState()
+        viewModelScope.launch { overlays.observe().collect { overlay -> _state.value = _state.value.copy(overlays = overlay) } }
     }
-    fun toggle(layer: MapLayer) {
-        val status = _state.value.layers.getValue(layer)
-        _state.value = _state.value.copy(layers = _state.value.layers + (layer to status.copy(visible = !status.visible)))
-        reloadViewport()
+
+    private fun persistState() {
+        val handle = savedStateHandle ?: return
+        val current = _state.value
+        handle[STATE_QUERY] = current.searchQuery
+        handle[STATE_SELECTED] = current.selected?.entity?.let(::encode)
+        handle[STATE_SHEET_OPEN] = current.selected != null
+        // An ambiguity chooser represents a transient pointer interaction. It must never survive it.
+        handle.remove<ArrayList<String>>(STATE_AMBIGUITY)
+        handle.remove<Boolean>(STATE_CHOOSER_OPEN)
+        handle[STATE_NOTE_DRAFT] = current.noteDraft
     }
-    fun reloadViewport(bounds: GeographicBounds = _state.value.currentBounds) {
-        // The static basemap is entirely tile-driven. Camera motion must never start WKB
-        // decoding, sidecar queries, or GeoJSON serialization.
-        _state.value = _state.value.copy(currentBounds = bounds)
-        return
-        @Suppress("UNREACHABLE_CODE")
-        viewportJob?.cancel()
-        viewportJob = viewModelScope.launch {
-            delay(250)
-            _state.value = _state.value.copy(currentBounds = bounds)
-            val enabled = _state.value.layers
-            if (enabled.getValue(MapLayer.WATER).visible) loadBounded(MapLayer.WATER, "water", bounds, MapLoadPolicy.budget(MapLayer.WATER))
-            if (enabled.getValue(MapLayer.RIVERS).visible) loadBounded(MapLayer.RIVERS, "rivers", bounds, MapLoadPolicy.budget(MapLayer.RIVERS))
-            if (enabled.getValue(MapLayer.LAND_COVER).visible) loadBounded(MapLayer.LAND_COVER, "land_cover", bounds, MapLoadPolicy.budget(MapLayer.LAND_COVER))
-            if (enabled.getValue(MapLayer.SETTLEMENTS).visible) {
-                val settlements = mapRepository.loadSettlements(bounds, MapLoadPolicy.budget(MapLayer.SETTLEMENTS))
-                updateLayer(MapLayer.SETTLEMENTS, settlements.features.size, settlements.skipped, settlements.durationMs, null)
-                val payload = withContext(Dispatchers.Default) { settlements.features.toSettlementGeoJson() }
-                _state.value = _state.value.copy(settlementGeoJson = payload)
+
+    private fun restoreSavedState() {
+        val handle = savedStateHandle ?: return
+        _state.value = _state.value.copy(
+            searchQuery = handle.get<String>(STATE_QUERY).orEmpty(),
+            searching = false,
+            searchError = null,
+            noteDraft = handle.get<String>(STATE_NOTE_DRAFT).orEmpty(),
+            ambiguity = emptyList(),
+        )
+        handle.remove<ArrayList<String>>(STATE_AMBIGUITY)
+        handle.remove<Boolean>(STATE_CHOOSER_OPEN)
+        val selected = handle.get<String>(STATE_SELECTED)?.let(::decode)
+        viewModelScope.launch {
+            if (handle.get<Boolean>(STATE_SHEET_OPEN) == true && selected != null) {
+                entityFor(selected)?.let { (entity, available) -> showSelected(entity, available, navigate = false) }
             }
         }
     }
-    fun select(text: String) { _state.value = _state.value.copy(selectedDescription = text) }
-    fun clearSelection() { _state.value = _state.value.copy(selectedDescription = null) }
-    private suspend fun loadStatic(layer: MapLayer, loader: suspend () -> LayerLoadResult) { applyLayerResult(layer, loader()) }
-    private suspend fun loadBounded(layer: MapLayer, source: String, bounds: GeographicBounds, limit: Int) { applyLayerResult(layer, mapRepository.loadBounded(source, bounds, limit)) }
-    private suspend fun applyLayerResult(layer: MapLayer, result: LayerLoadResult) {
-        updateLayer(layer, result.features.size, result.skipped, result.durationMs, result.error, result.omittedForPayloadBudget)
-        _state.value = when (layer) {
-            MapLayer.NATIONS -> _state.value.copy(nationGeoJson = withContext(Dispatchers.Default) { result.features.toWorldGeoJson() })
-            MapLayer.ADMIN_REGIONS -> _state.value.copy(adminGeoJson = withContext(Dispatchers.Default) { result.features.toWorldGeoJson() })
-            MapLayer.WATER -> _state.value.copy(waterGeoJson = withContext(Dispatchers.Default) { result.features.toWorldGeoJson() })
-            MapLayer.RIVERS -> _state.value.copy(riverGeoJson = withContext(Dispatchers.Default) { result.features.toWorldGeoJson() })
-            MapLayer.LAND_COVER -> _state.value.copy(landcoverGeoJson = withContext(Dispatchers.Default) { result.features.toWorldGeoJson() })
-            MapLayer.SETTLEMENTS -> _state.value
+
+    private fun encode(entity: SemanticEntity) = "${entity.type.name}|${entity.id}"
+    private fun decode(value: String): SemanticRef? {
+        val divider = value.indexOf('|')
+        if (divider <= 0 || divider == value.lastIndex) return null
+        val type = runCatching { GeographicEntityType.valueOf(value.substring(0, divider)) }.getOrNull() ?: return null
+        return runCatching { SemanticRef(type, value.substring(divider + 1)) }.getOrNull()
+    }
+
+    private suspend fun entityFor(ref: SemanticRef): Pair<SemanticEntity, Boolean>? {
+        semantic.find(ref.type, ref.id)?.let { return it to true }
+        val cached = statuses.snapshot(ref) ?: return null
+        val parent = if (cached.parentEntityType != null && cached.parentEntityId != null) SemanticRef(cached.parentEntityType, cached.parentEntityId) else null
+        return SemanticEntity(cached.entityType, cached.entityId, cached.localName, cached.englishName, parent, cached.parentDisplayName.orEmpty(), cached.latitude, cached.longitude) to cached.availableInActivePackage
+    }
+
+    private companion object {
+        const val STATE_QUERY = "map.search.query"
+        const val STATE_SELECTED = "map.selected.ref"
+        const val STATE_SHEET_OPEN = "map.sheet.open"
+        const val STATE_AMBIGUITY = "map.ambiguity.refs"
+        const val STATE_CHOOSER_OPEN = "map.chooser.open"
+        const val STATE_NOTE_DRAFT = "map.note.draft"
+    }
+
+    fun loadInitial() = Unit
+
+    /** Captures the live camera snapshot supplied by MapScreen at this exact keystroke. */
+    fun search(query: String, context: SemanticSearchRanking.Context?) {
+        val safe = query.replace(Regex("[\\r\\n]+"), " ")
+        val generation = ++searchGeneration
+        supersedeMapTap()
+        _state.value = _state.value.copy(searchQuery = safe, searchError = null, ambiguity = emptyList())
+        persistState()
+        searchJob?.cancel()
+        if (safe.isBlank()) {
+            _state.value = _state.value.copy(suggestions = emptyList(), searching = false)
+            persistState()
+            return
+        }
+        searchJob = viewModelScope.launch {
+            delay(180)
+            if (generation != searchGeneration) return@launch
+            _state.value = _state.value.copy(searching = true)
+            try {
+                val results = semantic.search(safe, context)
+                ensureActive()
+                if (generation == searchGeneration && _state.value.searchQuery == safe) {
+                    _state.value = _state.value.copy(suggestions = results, searching = false)
+                    persistState()
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (generation == searchGeneration) {
+                    _state.value = _state.value.copy(suggestions = emptyList(), searching = false, searchError = "Search is temporarily unavailable.")
+                    persistState()
+                }
+            }
         }
     }
-    private fun updateLayer(layer: MapLayer, loaded: Int, skipped: Int, duration: Long, error: String?, omitted: Int = 0) {
-        val prior = _state.value.layers.getValue(layer)
-        _state.value = _state.value.copy(layers = _state.value.layers + (layer to prior.copy(loading = false, loadedFeatures = loaded, skippedFeatures = skipped, loadDurationMs = duration, error = error, omittedForPayloadBudget = omitted)))
+
+    private suspend fun geometryBounds(entity: SemanticEntity): SemanticBounds? = withContext(Dispatchers.IO) {
+        if (entity.type !in setOf(GeographicEntityType.COUNTRY, GeographicEntityType.ADMIN_REGION)) return@withContext null
+        val db = worldDatabaseRepository.databaseOrNull() ?: return@withContext null
+        val table = if (entity.type == GeographicEntityType.COUNTRY) "nation" else "admin_regions"
+        db.rawQuery("SELECT geometry_wkb FROM $table WHERE source_key=?", arrayOf(entity.id)).use { cursor ->
+            if (!cursor.moveToFirst() || cursor.isNull(0)) null else SemanticBounds.fromWkb(cursor.getBlob(0))
+        }
     }
+
+    /** Only an explicit MapLibre click calls this. Each new interaction owns a fresh token. */
+    fun onMapTap(query: RenderedLabelQuery, screen: PointF) {
+        val generation = mapInteraction.beginTap()
+        labelJob?.cancel()
+        _state.value = _state.value.copy(ambiguity = emptyList())
+        labelJob = viewModelScope.launch {
+            val queryResult = query.query(screen)
+            if (!mapInteraction.isCurrent(generation)) return@launch
+            when (queryResult) {
+                RenderedLabelQueryResult.NotReady -> Unit
+                is RenderedLabelQueryResult.Ready -> when (val result = labelResolver.resolve(queryResult.candidates)) {
+                    is RenderedLabelResolution.Unique -> if (mapInteraction.isCurrent(generation)) select(result.entity)
+                    is RenderedLabelResolution.Ambiguous -> if (mapInteraction.isCurrent(generation)) {
+                        _state.value = _state.value.copy(ambiguity = result.candidates)
+                        persistState()
+                    }
+                    RenderedLabelResolution.NoMatch, RenderedLabelResolution.Unsupported -> Unit
+                }
+            }
+        }
+    }
+
+    private fun supersedeMapTap() {
+        mapInteraction.supersede()
+        labelJob?.cancel()
+        if (_state.value.ambiguity.isNotEmpty()) _state.value = _state.value.copy(ambiguity = emptyList())
+    }
+
+    fun chooseAmbiguity(entity: SemanticEntity) {
+        supersedeMapTap()
+        choose(entity)
+    }
+    fun dismissAmbiguity() { supersedeMapTap(); persistState() }
+    fun submitSearch() { _state.value.suggestions.firstOrNull()?.let(::choose) }
+    fun choose(entity: SemanticEntity) {
+        searchJob?.cancel()
+        supersedeMapTap()
+        viewModelScope.launch { select(entity) }
+    }
+    private suspend fun select(entity: SemanticEntity) = showSelected(entity, available = true, navigate = true)
+
+    private suspend fun showSelected(entity: SemanticEntity, available: Boolean, navigate: Boolean) {
+        val ref = SemanticRef(entity.type, entity.id)
+        if (available) statuses.cacheSnapshot(entity)
+        val navigation = if (navigate) SemanticNavigation.target(entity, geometryBounds(entity)) else null
+        val status = statuses.status(ref)
+        val note = statuses.note(ref)
+        _state.value = _state.value.copy(
+            searchQuery = if (navigate) "" else _state.value.searchQuery,
+            suggestions = emptyList(), searching = false, searchError = null, ambiguity = emptyList(),
+            selected = SelectedEntity(entity, status?.fallbackStatus, status?.effectiveStatus, visibleExplanation(status), note, available),
+            cameraTarget = navigation?.let { CameraTarget(it.latitude, it.longitude, it.zoom, it.bounds) },
+            noteDraft = if (navigate) note.orEmpty() else _state.value.noteDraft.ifBlank { note.orEmpty() },
+        )
+        persistState()
+    }
+
+    private fun visibleExplanation(status: com.example.waypoint.core.database.user.EntityStatusEntity?): String? {
+        val current = status?.effectiveStatus ?: return null
+        return when {
+            status.historyMinimumStatus != null && current.priority >= status.historyMinimumStatus.priority ->
+                "This place remains ${current.displayName()} because it contains recorded ${if (status.historyMinimumStatus == TravelStatus.LIVED_IN) "residence" else "visit"} history."
+            status.fallbackStatus != null && current.priority > status.fallbackStatus.priority ->
+                "Your ${status.fallbackStatus.displayName()} choice has been saved, but this place remains ${current.displayName()} because a contained place has that status."
+            else -> null
+        }
+    }
+
+    fun clearSelection() { supersedeMapTap(); _state.value = _state.value.copy(selected = null, noteDraft = ""); persistState() }
+    fun consumeCameraTarget() { sessionCamera.explicitCommandIssued = true; _state.value = _state.value.copy(cameraTarget = null) }
+    fun rememberCamera(latitude: Double, longitude: Double, zoom: Double, bearing: Double, tilt: Double) {
+        sessionCamera.update(CameraTarget(latitude, longitude, zoom, bearing = bearing, tilt = tilt))
+    }
+    fun markUserCameraMoved() { sessionCamera.userControlled = true }
+    fun beginColdLocationRequest(): Boolean {
+        if (sessionCamera.userControlled || sessionCamera.explicitCommandIssued || sessionCamera.coldLocationRequested || sessionCamera.coldLocationApplied) return false
+        sessionCamera.coldLocationRequested = true
+        return true
+    }
+    fun applyColdLocation(latitude: Double, longitude: Double, zoom: Double): Boolean {
+        if (sessionCamera.userControlled || sessionCamera.explicitCommandIssued || sessionCamera.coldLocationApplied) return false
+        sessionCamera.coldLocationApplied = true
+        sessionCamera.update(CameraTarget(latitude, longitude, zoom))
+        return true
+    }
+    fun lastCamera(): CameraTarget? = sessionCamera.current
+
+    fun setStatus(value: TravelStatus) {
+        val selected = _state.value.selected ?: return
+        if (selected.entity.type == GeographicEntityType.WORLD_REGION) return
+        viewModelScope.launch {
+            val requested = if (selected.fallback == value) null else value
+            val result = statuses.setFallback(SemanticRef(selected.entity.type, selected.entity.id), requested)
+            val current = statuses.status(SemanticRef(selected.entity.type, selected.entity.id))
+            _state.value = _state.value.copy(selected = selected.copy(fallback = current?.fallbackStatus, effective = current?.effectiveStatus, explanation = result.explanation?.replace("status is saved as its fallback", "choice has been saved")))
+            persistState()
+        }
+    }
+
+    fun updateOverlayPreferences(transform: (PersonalOverlayPreferences) -> PersonalOverlayPreferences) {
+        overlays.updatePreferences(transform)
+    }
+
+    fun selectOverlayPin(ref: SemanticRef) {
+        viewModelScope.launch { entityFor(ref)?.let { (entity, available) -> showSelected(entity, available, navigate = false) } }
+    }
+
+    fun changeNote(text: String) { _state.value = _state.value.copy(noteDraft = text); persistState() }
+    fun saveNote() {
+        val selected = _state.value.selected ?: return
+        viewModelScope.launch {
+            val note = _state.value.noteDraft.trim().ifBlank { null }
+            statuses.saveNote(SemanticRef(selected.entity.type, selected.entity.id), note)
+            _state.value = _state.value.copy(selected = selected.copy(note = note), noteDraft = note.orEmpty())
+            persistState()
+        }
+    }
+    fun deleteNote() { _state.value = _state.value.copy(noteDraft = ""); saveNote() }
 }
-private const val EMPTY_FEATURE_COLLECTION = "{\"type\":\"FeatureCollection\",\"features\":[]}"
-private fun List<WorldMapFeature>.toWorldGeoJson() = GeoJsonFeatureCollectionWriter.write(map { GeoJsonFeature(it.geometry, mapOf("id" to it.id.toString(), "name" to it.name, "type" to it.type)) })
-private fun List<SettlementMapFeature>.toSettlementGeoJson() = GeoJsonFeatureCollectionWriter.write(map { GeoJsonFeature(GeoJsonGeometry.PointGeometry(GeoCoordinate(it.longitude,it.latitude)), mapOf("id" to it.id.toString(), "name" to it.name, "type" to it.type)) })
+
+fun TravelStatus.displayName(): String = when (this) {
+    TravelStatus.PLANNED -> "Planned"
+    TravelStatus.VISITED -> "Visited"
+    TravelStatus.LIVED_IN -> "Lived in"
+}

@@ -4,22 +4,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WorldMapManifestTest {
-    @Test fun releasedFormat4ManifestParsesAsV4() {
-        val file = java.io.File("../local-data/travel-world-map.manifest.json").canonicalFile
-        assertTrue("missing fixture $file", file.isFile)
-        val manifest = WorldMapManifest.parse(file.readText())
-        assertTrue(manifest is WorldMapManifest.V4)
-        assertEquals("travel-world-mobile.sqlite", manifest.runtimeSqlite.filename)
+    private val layers = "\"boundary\",\"landcover\",\"park\",\"place\",\"transportation\",\"transportation_name\",\"water\",\"water_name\",\"waterway\""
+    private fun v4(format: Int = 4, consumer: Int = 4) = """{"format_version":$format,"validation_status":"validated","runtime_sqlite":{"filename":"any.sqlite","bytes":4096,"sha256":"db","database_version":"0.4.0","schema_version":4,"application_id":1415404098},"basemap_pmtiles":{"filename":"any.pmtiles","bytes":8,"sha256":"map","pmtiles_version":3},"basemap_schema":{"schema_name":"OpenMapTiles","emitted_layers":[$layers]},"attribution":{"OpenStreetMap":"x","OpenMapTiles":"x"},"database_schema":{"consumer_compatibility_version":$consumer},"package":{"min_zoom":0,"max_zoom":14},"bounds":[-180,-90,180,90]}"""
+    @Test fun validFormat4ManifestParsesWithoutLocalData() {
+        val manifest = WorldMapManifest.parse(v4()) as WorldMapManifest.V4
+        assertEquals("any.sqlite", manifest.runtimeSqlite.filename)
+        assertEquals(WorldMapSetValidator.openMapTilesLayers, manifest.layers)
+        assertEquals(4, manifest.consumerCompatibilityVersion)
+        assertEquals("0.4.0", manifest.semanticArtifactVersion)
+        assertEquals(4, manifest.semanticSchemaVersion)
+        assertEquals(1415404098, manifest.semanticApplicationId)
+        assertEquals(3, manifest.pmtilesVersion)
     }
-    private val layers = "\"aerodrome_label\",\"aeroway\",\"boundary\",\"building\",\"housenumber\",\"landcover\",\"landuse\",\"mountain_peak\",\"park\",\"place\",\"poi\",\"transportation\",\"transportation_name\",\"water\",\"water_name\",\"waterway\""
-    @Test fun format4KeepsRuntimeAndSourceRolesDistinct() {
-        val text = """{"format_version":4,"validation_status":"validated_with_documented_limitations","source_sqlite":{"filename":"travel-world.sqlite"},"runtime_sqlite":{"filename":"travel-world-mobile.sqlite","bytes":292343808,"sha256":"db"},"basemap_pmtiles":{"filename":"travel-world-map.pmtiles","bytes":5132892422,"sha256":"map","minimum_zoom":0,"maximum_zoom":14,"bounds":[-122.9,-60.3,-23.2,16.9]},"basemap_schema":{"schema_name":"OpenMapTiles","emitted_layers":[$layers],"per_layer_zoom_ranges":{}},"attribution":{"OpenStreetMap":"x","OpenMapTiles":"x"}}"""
-        val result=WorldMapManifest.parse(text) as WorldMapManifest.V4
-        assertEquals("travel-world-mobile.sqlite",result.runtimeSqlite.filename); assertEquals(5_132_892_422L,result.pmtiles.bytes); assertEquals(WorldMapSetValidator.openMapTilesLayers,result.layers)
+    @Test fun unsupportedFormatIsRejected() {
+        assertThrows(WorldDatabaseException::class.java) { WorldMapManifest.parse(v4(format = 5)) }
     }
     @Test fun format3RemainsAnExplicitTransitionModel() {
-        val text="""{"format_version":3,"validation_status":"validated","pmtiles_filename":"travel-world-map.pmtiles","pmtiles_bytes":1,"pmtiles_sha256":"x","source_sqlite_filename":"travel-world.sqlite","source_sqlite_bytes":2,"source_sqlite_sha256":"y","layers":["nations","admin_regions","settlements"]}"""
+        val text="""{"format_version":3,"validation_status":"validated","pmtiles_filename":"map.pmtiles","pmtiles_bytes":1,"pmtiles_sha256":"x","source_sqlite_filename":"world.sqlite","source_sqlite_bytes":2,"source_sqlite_sha256":"y","layers":["nations","admin_regions","settlements"]}"""
         assertTrue(WorldMapManifest.parse(text) is WorldMapManifest.V3)
     }
-    @Test fun largePmtilesValueIsLongAndNeverTruncates() { val bytes=5_132_892_422L; assertTrue(bytes > Int.MAX_VALUE); assertEquals(5_132_892_422L,bytes) }
 }

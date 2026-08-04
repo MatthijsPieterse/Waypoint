@@ -37,6 +37,7 @@ android {
     kotlinOptions {
         jvmTarget = "11"
     }
+    sourceSets { getByName("androidTest").assets.srcDir("$projectDir/schemas") }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -57,12 +58,14 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
+    implementation(libs.androidx.sqlite)
     implementation(libs.maplibre.compose)
     implementation(libs.locationtech.jts.core)
     ksp(libs.androidx.room.compiler)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(libs.androidx.room.testing)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.tooling)

@@ -2,9 +2,9 @@ package com.example.waypoint.core.database.world
 
 import android.database.Cursor
 import com.example.waypoint.core.geometry.GeoJsonGeometry
+import com.example.waypoint.core.geometry.GeographicBounds
 import com.example.waypoint.core.geometry.GeometryDecodeResult
 import com.example.waypoint.core.geometry.WkbGeometryDecoder
-import com.example.waypoint.core.geometry.GeographicBounds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -20,6 +20,7 @@ data class WorldMapFeature(
     val sourceKey: String,
     val geometry: GeoJsonGeometry,
 )
+
 data class LayerLoadResult(
     val features: List<WorldMapFeature>,
     val skipped: Int,
@@ -28,131 +29,291 @@ data class LayerLoadResult(
     val omittedForPayloadBudget: Int = 0,
 )
 
-class WorldMapRepository(private val worldDatabaseRepository: WorldDatabaseRepository) {
-    suspend fun loadNations(): LayerLoadResult = load(
-        "nation",
-        "SELECT id,name,english_name,territory_type,source_key,geometry_wkb FROM nation ORDER BY id",
+/**
+ * Loads semantic entities that are intentionally stored in the semantic
+ * SQLite database.
+ *
+ * Water, rivers, and landcover are rendered directly from PMTiles and must
+ * never be queried from semantic SQLite.
+ */
+class WorldMapRepository(
+    private val worldDatabaseRepository: WorldDatabaseRepository,
+) {
+    suspend fun loadNations(): LayerLoadResult = loadGeometryLayer(
+        layer = "nation",
+        sql = """
+            SELECT
+                id,
+                name,
+                english_name,
+                territory_type,
+                source_key,
+                geometry_wkb
+            FROM nation
+            ORDER BY id
+        """.trimIndent(),
         maximumWkbBytes = MapSourcePayloadBudget.maximumWkbBytes("nation"),
     )
-    suspend fun loadAdminRegions(): LayerLoadResult = load(
-        "admin_regions",
-        "SELECT id,name,english_name,CAST(admin_level AS TEXT),source_key,geometry_wkb FROM admin_regions ORDER BY id",
-        maximumWkbBytes = MapSourcePayloadBudget.maximumWkbBytes("admin_regions"),
+
+    suspend fun loadAdminRegions(): LayerLoadResult = loadGeometryLayer(
+        layer = "admin_regions",
+        sql = """
+            SELECT
+                id,
+                name,
+                english_name,
+                CAST(admin_level AS TEXT),
+                source_key,
+                geometry_wkb
+            FROM admin_regions
+            ORDER BY id
+        """.trimIndent(),
+        maximumWkbBytes = MapSourcePayloadBudget.maximumWkbBytes(
+            "admin_regions",
+        ),
     )
 
-    suspend fun loadBounded(layer: String, bounds: GeographicBounds, limit: Int): LayerLoadResult {
-        val index=worldDatabaseRepository.spatialIndexOrNull() ?: return LayerLoadResult(emptyList(),0,0,"Spatial index unavailable")
-        val key=when(layer){"water"->"water";"rivers"->"river";"land_cover"->"landcover";else->error("Unsupported")}; val ids=index.query(key,bounds,limit).map{it.id}; if(ids.isEmpty())return LayerLoadResult(emptyList(),0,0)
-        val table=when(key){"water"->"water_features";"river"->"river_features";else->"landcover_features"}
-        return loadByIds(
-            layer = layer,
-            table = table,
-            ids = ids,
-            maximumWkbBytes = MapSourcePayloadBudget.maximumWkbBytes(layer),
+    /**
+     * Kept temporarily for source compatibility with older map-screen code.
+     *
+     * These visual layers are now supplied by PMTiles, so this method must not
+     * query water_features, river_features, or landcover_features.
+     *
+     * Remove this method after all obsolete callers have been deleted.
+     */
+    @Deprecated(
+        message = "Water, rivers, and landcover are rendered from PMTiles.",
+    )
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun loadBounded(
+        layer: String,
+        bounds: GeographicBounds,
+        limit: Int,
+    ): LayerLoadResult {
+        return when (layer) {
+            "water",
+            "rivers",
+            "land_cover",
+                -> LayerLoadResult(
+                features = emptyList(),
+                skipped = 0,
+                durationMs = 0,
+            )
+
+            else -> LayerLoadResult(
+                features = emptyList(),
+                skipped = 0,
+                durationMs = 0,
+                error = "Unsupported bounded semantic layer: $layer",
+            )
+        }
+    }
+
+    suspend fun loadSettlements(
+        bounds: GeographicBounds,
+        limit: Int,
+    ): SettlementLoadResult = withContext(Dispatchers.IO) {
+        if (limit <= 0) {
+            return@withContext SettlementLoadResult(
+                features = emptyList(),
+                skipped = 0,
+                durationMs = 0,
+            )
+        }
+
+        val database = worldDatabaseRepository.databaseOrNull()
+            ?: return@withContext SettlementLoadResult(
+                features = emptyList(),
+                skipped = 0,
+                durationMs = 0,
+            )
+
+        val index = worldDatabaseRepository.spatialIndexOrNull()
+            ?: return@withContext SettlementLoadResult(
+                features = emptyList(),
+                skipped = 0,
+                durationMs = 0,
+            )
+
+        val started = TimeSource.Monotonic.markNow()
+
+        val ids = index.query(
+            layer = "settlement",
+            bounds = bounds,
+            max = limit,
+        ).map { candidate ->
+            candidate.id
+        }
+
+        if (ids.isEmpty()) {
+            return@withContext SettlementLoadResult(
+                features = emptyList(),
+                skipped = 0,
+                durationMs = started.elapsedNow().inWholeMilliseconds,
+            )
+        }
+
+        val placeholders = ids.joinToString(",") { "?" }
+
+        val sql = """
+            SELECT
+                s.id,
+                s.name,
+                s.english_name,
+                s.settlement_type,
+                s.lat,
+                s.lon,
+                s.population,
+                n.name,
+                a.name
+            FROM settlements AS s
+            LEFT JOIN nation AS n
+                ON n.id = s.nation_id
+            LEFT JOIN admin_regions AS a
+                ON a.id = s.admin_region_id
+            WHERE s.id IN ($placeholders)
+        """.trimIndent()
+
+        val arguments = ids
+            .map(Long::toString)
+            .toTypedArray()
+
+        val rows = mutableListOf<SettlementMapFeature>()
+
+        database.rawQuery(
+            sql,
+            arguments,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                coroutineContext.ensureActive()
+
+                rows += SettlementMapFeature(
+                    id = cursor.getLong(0),
+                    name = cursor.getString(1),
+                    englishName = cursor.getStringOrNull(2),
+                    type = cursor.getString(3),
+                    latitude = cursor.getDouble(4),
+                    longitude = cursor.getDouble(5),
+                    population = cursor.getLongOrNull(6),
+                    nation = cursor.getStringOrNull(7),
+                    adminRegion = cursor.getStringOrNull(8),
+                )
+            }
+        }
+
+        SettlementLoadResult(
+            features = rows,
+            skipped = 0,
+            durationMs = started.elapsedNow().inWholeMilliseconds,
         )
     }
 
-    suspend fun loadSettlements(bounds: GeographicBounds, limit: Int): SettlementLoadResult = withContext(Dispatchers.Default) {
-        val database = worldDatabaseRepository.databaseOrNull() ?: return@withContext SettlementLoadResult(emptyList(), 0, 0); val index=worldDatabaseRepository.spatialIndexOrNull()?:return@withContext SettlementLoadResult(emptyList(),0,0)
-        val start = TimeSource.Monotonic.markNow()
-        val ids=index.query("settlement",bounds,limit).map{it.id}; if(ids.isEmpty())return@withContext SettlementLoadResult(emptyList(),0,start.elapsedNow().inWholeMilliseconds); val args=ids.map(Long::toString).toTypedArray(); val sql = "SELECT s.id,s.name,s.english_name,s.settlement_type,s.lat,s.lon,s.population,n.name,a.name FROM settlements s LEFT JOIN nation n ON n.id=s.nation_id LEFT JOIN admin_regions a ON a.id=s.admin_region_id WHERE s.id IN (${ids.joinToString(","){ "?" }})"
-        val rows = mutableListOf<SettlementMapFeature>()
-        database.rawQuery(sql, args).use { cursor ->
-            while (cursor.moveToNext()) {
-                coroutineContext.ensureActive()
-                rows += SettlementMapFeature(cursor.getLong(0), cursor.getString(1), cursor.getString(2), cursor.getString(3), cursor.getDouble(4), cursor.getDouble(5), cursor.getLongOrNull(6), cursor.getString(7), cursor.getString(8))
-            }
-        }
-        SettlementLoadResult(rows, 0, start.elapsedNow().inWholeMilliseconds)
-    }
-
-    private suspend fun load(
+    private suspend fun loadGeometryLayer(
         layer: String,
         sql: String,
-        args: Array<String> = emptyArray(),
+        arguments: Array<String> = emptyArray(),
         maximumWkbBytes: Int = Int.MAX_VALUE,
-    ): LayerLoadResult = withContext(Dispatchers.Default) {
-        val database = worldDatabaseRepository.databaseOrNull() ?: return@withContext LayerLoadResult(emptyList(), 0, 0, "World database is not ready")
-        val start = TimeSource.Monotonic.markNow()
+    ): LayerLoadResult = withContext(Dispatchers.IO) {
+        val database = worldDatabaseRepository.databaseOrNull()
+            ?: return@withContext LayerLoadResult(
+                features = emptyList(),
+                skipped = 0,
+                durationMs = 0,
+                error = "World database is not ready",
+            )
+
+        val started = TimeSource.Monotonic.markNow()
         val features = mutableListOf<WorldMapFeature>()
+
         var skipped = 0
         var omitted = 0
-        var wkbBytes = 0
-        database.rawQuery(sql, args).use { cursor ->
+        var acceptedWkbBytes = 0
+
+        database.rawQuery(
+            sql,
+            arguments,
+        ).use { cursor ->
             while (cursor.moveToNext()) {
                 coroutineContext.ensureActive()
-                val blob = cursor.getBlob(5)
-                if (blob.size > maximumWkbBytes || wkbBytes + blob.size > maximumWkbBytes) {
-                    omitted++
+
+                val geometryWkb = cursor.getBlob(5)
+
+                val exceedsIndividualLimit =
+                    geometryWkb.size > maximumWkbBytes
+
+                val exceedsCombinedLimit =
+                    acceptedWkbBytes + geometryWkb.size > maximumWkbBytes
+
+                if (exceedsIndividualLimit || exceedsCombinedLimit) {
+                    omitted += 1
                     continue
                 }
-                wkbBytes += blob.size
-                when (val decoded = WkbGeometryDecoder.decode(blob)) {
-                    is GeometryDecodeResult.Success -> features += WorldMapFeature(cursor.getLong(0), layer, cursor.getString(1), cursor.getString(2), cursor.getString(3), cursor.getString(4), decoded.geometry)
-                    is GeometryDecodeResult.Failure -> skipped++
-                }
-            }
-        }
-        LayerLoadResult(features, skipped, start.elapsedNow().inWholeMilliseconds, omittedForPayloadBudget = omitted)
-    }
 
-    /**
-     * MapLibre's GeoJSON source API requires one in-memory payload. Keep the input WKB bounded
-     * before decoding so one unusually detailed layer cannot allocate hundreds of MiB on device.
-     */
-    private suspend fun loadByIds(
-        layer: String,
-        table: String,
-        ids: List<Long>,
-        maximumWkbBytes: Int,
-    ): LayerLoadResult = withContext(Dispatchers.Default) {
-        val database = worldDatabaseRepository.databaseOrNull()
-            ?: return@withContext LayerLoadResult(emptyList(), 0, 0, "World database is not ready")
-        val start = TimeSource.Monotonic.markNow()
-        val features = ArrayList<WorldMapFeature>()
-        var skipped = 0
-        var omitted = 0
-        var wkbBytes = 0
-        ids.chunked(SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
-            coroutineContext.ensureActive()
-            val placeholders = chunk.joinToString(",") { "?" }
-            val sql = "SELECT id,name,NULL,feature_type,source_key,geometry_wkb FROM $table WHERE id IN ($placeholders)"
-            database.rawQuery(sql, chunk.map(Long::toString).toTypedArray()).use { cursor ->
-                while (cursor.moveToNext()) {
-                    coroutineContext.ensureActive()
-                    val blob = cursor.getBlob(5)
-                    if (blob.size > maximumWkbBytes || wkbBytes + blob.size > maximumWkbBytes) {
-                        omitted++
-                        continue
-                    }
-                    wkbBytes += blob.size
-                    when (val decoded = WkbGeometryDecoder.decode(blob)) {
-                        is GeometryDecodeResult.Success -> features += WorldMapFeature(
-                            cursor.getLong(0), layer, cursor.getString(1), cursor.getString(2),
-                            cursor.getString(3), cursor.getString(4), decoded.geometry,
+                acceptedWkbBytes += geometryWkb.size
+
+                when (
+                    val decoded = WkbGeometryDecoder.decode(geometryWkb)
+                ) {
+                    is GeometryDecodeResult.Success -> {
+                        features += WorldMapFeature(
+                            id = cursor.getLong(0),
+                            layer = layer,
+                            name = cursor.getStringOrNull(1),
+                            englishName = cursor.getStringOrNull(2),
+                            type = cursor.getStringOrNull(3),
+                            sourceKey = cursor.getString(4),
+                            geometry = decoded.geometry,
                         )
-                        is GeometryDecodeResult.Failure -> skipped++
+                    }
+
+                    is GeometryDecodeResult.Failure -> {
+                        skipped += 1
                     }
                 }
             }
         }
-        LayerLoadResult(features, skipped, start.elapsedNow().inWholeMilliseconds, omittedForPayloadBudget = omitted)
+
+        LayerLoadResult(
+            features = features,
+            skipped = skipped,
+            durationMs = started.elapsedNow().inWholeMilliseconds,
+            omittedForPayloadBudget = omitted,
+        )
     }
 }
 
-/** Conservative payload ceilings for the initial GeoJSON-based renderer. */
+/**
+ * Conservative payload ceilings for semantic geometry loaded into GeoJSON
+ * sources. PMTiles-only visual layers are intentionally absent.
+ */
 private object MapSourcePayloadBudget {
     fun maximumWkbBytes(layer: String): Int = when (layer) {
         "nation" -> 3 * 1024 * 1024
         "admin_regions" -> 4 * 1024 * 1024
-        "rivers" -> 3 * 1024 * 1024
-        "water", "land_cover" -> 2 * 1024 * 1024
         else -> 4 * 1024 * 1024
     }
 }
 
-private const val SQLITE_BIND_CHUNK_SIZE = 400
+data class SettlementMapFeature(
+    val id: Long,
+    val name: String,
+    val englishName: String?,
+    val type: String,
+    val latitude: Double,
+    val longitude: Double,
+    val population: Long?,
+    val nation: String?,
+    val adminRegion: String?,
+)
 
-data class SettlementMapFeature(val id: Long, val name: String, val englishName: String?, val type: String, val latitude: Double, val longitude: Double, val population: Long?, val nation: String?, val adminRegion: String?)
-data class SettlementLoadResult(val features: List<SettlementMapFeature>, val skipped: Int, val durationMs: Long)
-private fun Cursor.getLongOrNull(index: Int): Long? = if (isNull(index)) null else getLong(index)
+data class SettlementLoadResult(
+    val features: List<SettlementMapFeature>,
+    val skipped: Int,
+    val durationMs: Long,
+)
+
+private fun Cursor.getStringOrNull(index: Int): String? =
+    if (isNull(index)) null else getString(index)
+
+private fun Cursor.getLongOrNull(index: Int): Long? =
+    if (isNull(index)) null else getLong(index)

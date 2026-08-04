@@ -35,32 +35,21 @@ class WorldMapInstallation(private val files: WorldDatabaseFileManager, private 
 
     suspend fun inspect() = withContext(Dispatchers.IO) {
         val pending = pendingCandidates()
-        if (!files.hasPmtilesSet()) { _state.value = WorldMapInstallationState.Missing; return@withContext }
-        val installed = runCatching(::fastInstalledSnapshot).getOrElse { _state.value = WorldMapInstallationState.Invalid(it.message ?: "Installed map set is invalid.", MapDataSnapshot(pending=pending)); return@withContext }
-        // No candidate means no proposed transaction to validate. The active generation was
-        // already checksum-validated on publication, and fastInstalledSnapshot has checked its
-        // manifest/size/magic invariants. Avoid re-reading the 5 GiB archive on every launch.
+        val installed = if (files.hasPmtilesSet()) runCatching(::fastInstalledSnapshot).getOrElse { _state.value = WorldMapInstallationState.Invalid(it.message ?: "Installed map set is invalid.", MapDataSnapshot(pending=pending)); return@withContext } else null
         if (pending.isEmpty()) {
-            _state.value = WorldMapInstallationState.Ready(installed)
+            _state.value = installed?.let(WorldMapInstallationState::Ready) ?: WorldMapInstallationState.Missing
             return@withContext
         }
-        val proposed = proposedSnapshot(pending)
-        val validated = runCatching { WorldMapSetValidator.validate(proposed.manifest.file, proposed.pmtiles.file, proposed.sqlite.file) }
-        val issue = when {
-            pending.isEmpty() -> null
-            validated.isFailure -> "Pending set: ${validated.exceptionOrNull()?.message}. ${proposed.describe()}"
-            !canPromote(pending, validated.getOrThrow()) -> "Waiting for complete three-file format-4 candidate set. ${proposed.describe()}"
-            else -> null
-        }
-        _state.value = WorldMapInstallationState.Ready(installed.copy(pending=pending, latestError=issue))
-        if (pending.isNotEmpty() && issue == null) publish(proposed, pending, validated.getOrThrow())
+        validateAndPublish(installed ?: MapDataSnapshot(pending=pending, latestError="Restored pending package candidates."), pending)
     }
     fun setMapActive(active: Boolean) { mapActive = active; if (!active) mapDisposed?.complete(Unit) }
 
     suspend fun select(slot: RuntimeFileSlot, uri: Uri, resolver: ContentResolver) = withContext(Dispatchers.IO) {
         val prior = currentSnapshot()
         val candidate = files.candidateFile(slot)
-        _state.value = WorldMapInstallationState.Copying(prior.copy(pending=pendingCandidates() + (slot to PendingCandidate(slot,candidate.path,0,null,CandidateSource.COPY_IN_PROGRESS,"Copying ${slot.logicalFilename}"))), slot)
+        _state.value = WorldMapInstallationState.Copying(prior.copy(latestError = "Preparing ${slot.logicalFilename}; validation will begin after the copy."), slot)
+        val restoredPending = pendingCandidates()
+        _state.value = WorldMapInstallationState.Copying(prior.copy(pending = restoredPending + (slot to PendingCandidate(slot,candidate.path,0,null,CandidateSource.COPY_IN_PROGRESS,"Preparing ${slot.logicalFilename}; verification begins immediately after the copy.")), latestError = "Preparing ${slot.logicalFilename}; validation will begin after the copy."), slot)
         try {
             candidate.delete()
             val advertised = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c -> if(c.moveToFirst()&&!c.isNull(0)) c.getLong(0) else null }
@@ -71,12 +60,7 @@ class WorldMapInstallation(private val files: WorldDatabaseFileManager, private 
             val sha = WorldMapSetValidator.sha256(candidate)
             val pending = pendingCandidates() + (slot to PendingCandidate(slot,candidate.path,candidate.length(),sha,CandidateSource.PENDING,"Validated candidate: ${candidate.length()} bytes"))
             persistPending(pending)
-            val proposed = proposedSnapshot(pending); logProposedSet("validate",proposed,pending)
-            val manifest = runCatching { WorldMapSetValidator.validate(proposed.manifest.file,proposed.pmtiles.file,proposed.sqlite.file) }.getOrElse { e ->
-                _state.value=WorldMapInstallationState.Ready(prior.copy(pending=pending,latestError="Waiting for complete or matching set: ${e.message}. ${proposed.describe()}")); return@withContext
-            }
-            if (!canPromote(pending,manifest)) { _state.value=WorldMapInstallationState.Ready(prior.copy(pending=pending,latestError="Waiting for all PMTiles, mobile SQLite, and format-4 manifest candidates.")); return@withContext }
-            publish(proposed,pending,manifest)
+            validateAndPublish(prior, pending)
         } catch(e:Exception) { candidate.delete(); clearPersisted(slot); _state.value=WorldMapInstallationState.Ready(prior.copy(pending=pendingCandidates(),latestError=e.message ?: "Candidate import failed.")) }
     }
     private suspend fun copyStreaming(uri: Uri, resolver: ContentResolver, target: File, slot: RuntimeFileSlot, total: Long?, prior: MapDataSnapshot) {
@@ -104,12 +88,12 @@ class WorldMapInstallation(private val files: WorldDatabaseFileManager, private 
             }
             val activeManifest=files.manifestFile
             val finalPm=File(activeManifest.parentFile,manifest.pmtiles.filename); val finalDb=File(activeManifest.parentFile,manifest.runtimeSqlite.filename)
-            WorldMapSetValidator.validate(activeManifest,finalPm,finalDb)
-            val content=WorldMapSetValidator.sha256(finalPm); val generation=nextGeneration()
-            prefs.edit().putLong("world_size",finalDb.length()).putString("world_sha256",WorldMapSetValidator.sha256(finalDb)).putString("map_data_content_identity",content).putLong("map_data_generation",generation).apply()
+            verifyPublishedSet(activeManifest, finalPm, finalDb, manifest)
+            val content=manifest.pmtiles.sha256; val generation=nextGeneration()
+            prefs.edit().putLong("world_size",finalDb.length()).putString("world_sha256",manifest.runtimeSqlite.sha256).putString("map_data_content_identity",content).putLong("map_data_generation",generation).apply()
             databaseRepository.initialize()
             backups.forEach { (_,backup) -> backup.delete() }; RuntimeFileSlot.entries.forEach { files.candidateFile(it).delete(); clearPersisted(it) }
-            _state.value=WorldMapInstallationState.Ready(installedSnapshot()); Log.i("WorldMapInstall","publicationComplete=true generation=$generation source=${finalPm.path}")
+            _state.value=WorldMapInstallationState.Ready(fastInstalledSnapshot()); Log.i("WorldMapInstall","publicationComplete=true generation=$generation source=${finalPm.path}")
         } catch(e:Exception) {
             // Restore each old artifact, and restore old manifest last so recovery never exposes a mixed active set.
             backups.filter { it.first.name != files.manifestFile.name }.forEach { (target,backup) -> target.delete(); backup.renameTo(target) }
@@ -118,12 +102,29 @@ class WorldMapInstallation(private val files: WorldDatabaseFileManager, private 
         } finally { mapDisposed=null }
     }
     private fun validateCandidate(slot:RuntimeFileSlot,file:File) { when(slot) {
-        RuntimeFileSlot.PMTILES -> if(!file.inputStream().use { it.readNBytes(8) }.contentEquals(byteArrayOf(0x50,0x4d,0x54,0x69,0x6c,0x65,0x73,0x03))) throw WorldDatabaseException("Selected file is not PMTiles v3.")
-        RuntimeFileSlot.SQLITE -> if(file.length()<4096L || file.inputStream().use { String(it.readNBytes(16)) } != "SQLite format 3\u0000") throw WorldDatabaseException("Selected file is not SQLite.")
+        RuntimeFileSlot.PMTILES -> if(!file.inputStream().use { it.readHeader(8) }.contentEquals(byteArrayOf(0x50,0x4d,0x54,0x69,0x6c,0x65,0x73,0x03))) throw WorldDatabaseException("Selected file is not PMTiles v3.")
+        RuntimeFileSlot.SQLITE -> if(file.length()<4096L || file.inputStream().use { String(it.readHeader(16)) } != "SQLite format 3\u0000") throw WorldDatabaseException("Selected file is not SQLite.")
         RuntimeFileSlot.MANIFEST -> WorldMapManifest.parse(file.readText())
     } }
+    private suspend fun validateAndPublish(prior: MapDataSnapshot, pending: Map<RuntimeFileSlot, PendingCandidate>) {
+        _state.value=WorldMapInstallationState.Copying(prior.copy(pending=pending,latestError="Verifying package checksums and semantic SQLite integrity. This can take several minutes for a large PMTiles archive."),RuntimeFileSlot.MANIFEST)
+        val proposed = proposedSnapshot(pending); logProposedSet("validate",proposed,pending)
+        val manifest = runCatching { WorldMapSetValidator.validate(proposed.manifest.file,proposed.pmtiles.file,proposed.sqlite.file) }.getOrElse { e ->
+            _state.value=WorldMapInstallationState.Ready(prior.copy(pending=pending,latestError="Waiting for complete or matching set: ${e.message}. ${proposed.describe()}")); return
+        }
+        if (!canPromote(pending,manifest)) { _state.value=WorldMapInstallationState.Ready(prior.copy(pending=pending,latestError="Waiting for all PMTiles, mobile SQLite, and format-4 manifest candidates.")); return }
+        publish(proposed,pending,manifest)
+    }
+    private fun verifyPublishedSet(manifestFile: File, pmtilesFile: File, sqliteFile: File, expected: WorldMapManifest) {
+        val published=WorldMapManifest.parse(manifestFile.readText())
+        if (published.pmtiles != expected.pmtiles || published.runtimeSqlite != expected.runtimeSqlite || pmtilesFile.name != expected.pmtiles.filename || sqliteFile.name != expected.runtimeSqlite.filename || pmtilesFile.length() != expected.pmtiles.bytes || sqliteFile.length() != expected.runtimeSqlite.bytes) throw WorldDatabaseException("Published map set does not match the verified candidate set.")
+        if (!pmtilesFile.inputStream().use { it.readHeader(8) }.contentEquals(byteArrayOf(0x50,0x4d,0x54,0x69,0x6c,0x65,0x73,0x03))) throw WorldDatabaseException("Published map archive is not PMTiles v3.")
+    }
     private fun canPromote(pending:Map<RuntimeFileSlot,PendingCandidate>, manifest:WorldMapManifest) = manifest !is WorldMapManifest.V4 || RuntimeFileSlot.entries.all { pending[it]?.source == CandidateSource.PENDING }
-    private fun pendingCandidates():Map<RuntimeFileSlot,PendingCandidate> = RuntimeFileSlot.entries.mapNotNull { slot -> val f=files.candidateFile(slot); val remembered=prefs.getString("pending_${slot.name}_path",null); when { f.isFile -> slot to PendingCandidate(slot,f.path,f.length(),WorldMapSetValidator.sha256(f),CandidateSource.PENDING,"Restored validated candidate"); remembered != null -> slot to PendingCandidate(slot,remembered,0,null,CandidateSource.INVALID,"Stale candidate metadata"); else -> null } }.toMap()
+    private fun pendingCandidates():Map<RuntimeFileSlot,PendingCandidate> = RuntimeFileSlot.entries.mapNotNull { slot ->
+        val f=files.candidateFile(slot); val remembered=prefs.getString("pending_${slot.name}_path",null); val bytes=prefs.getLong("pending_${slot.name}_bytes",-1L); val sha=prefs.getString("pending_${slot.name}_sha256",null)
+        when { f.isFile && remembered == f.path && bytes == f.length() && !sha.isNullOrBlank() -> slot to PendingCandidate(slot,f.path,bytes,sha,CandidateSource.PENDING,"Restored staged candidate"); f.isFile -> slot to PendingCandidate(slot,f.path,f.length(),WorldMapSetValidator.sha256(f),CandidateSource.PENDING,"Restored validated candidate"); remembered != null -> slot to PendingCandidate(slot,remembered,0,null,CandidateSource.INVALID,"Stale candidate metadata"); else -> null }
+    }.toMap()
     private fun currentSnapshot():MapDataSnapshot = when(val s=_state.value) { is WorldMapInstallationState.Ready->s.snapshot; is WorldMapInstallationState.Copying->s.snapshot; is WorldMapInstallationState.Replacing->s.snapshot; is WorldMapInstallationState.Invalid->s.snapshot; else->MapDataSnapshot() }
     private data class ProposedComponent(val slot:RuntimeFileSlot,val file:File,val source:CandidateSource)
     private data class ProposedSet(val sqlite:ProposedComponent,val pmtiles:ProposedComponent,val manifest:ProposedComponent) { fun forSlot(slot:RuntimeFileSlot)=when(slot){RuntimeFileSlot.SQLITE->sqlite;RuntimeFileSlot.PMTILES->pmtiles;RuntimeFileSlot.MANIFEST->manifest}; fun describe()="proposed=[PMTiles=${pmtiles.source}:${pmtiles.file.length()}, SQLite=${sqlite.source}:${sqlite.file.length()}, Manifest=${manifest.source}:${manifest.file.length()}]" }
@@ -135,7 +136,7 @@ class WorldMapInstallation(private val files: WorldDatabaseFileManager, private 
     private fun persistPending(pending:Map<RuntimeFileSlot,PendingCandidate>)=prefs.edit().also { e->pending.forEach{(s,c)->e.putString("pending_${s.name}_path",c.path).putLong("pending_${s.name}_bytes",c.bytes).putString("pending_${s.name}_sha256",c.sha256)} }.apply()
     private fun clearPersisted(slot:RuntimeFileSlot)=prefs.edit().remove("pending_${slot.name}_path").remove("pending_${slot.name}_bytes").remove("pending_${slot.name}_sha256").apply()
     private fun logProposedSet(phase:String,p:ProposedSet,pending:Map<RuntimeFileSlot,PendingCandidate>)=Log.i("WorldMapInstall","phase=$phase generation=${prefs.getLong("map_data_generation",0)} ${p.describe()} pending=${pending.keys}")
-    private fun installedSnapshot():MapDataSnapshot { val m=WorldMapSetValidator.validate(files.manifestFile,files.pmtilesFile,files.databaseFile); val mapHash=WorldMapSetValidator.sha256(files.pmtilesFile); val generation=prefs.getLong("map_data_generation",0L).takeIf{it>0}?:1L.also{prefs.edit().putLong("map_data_generation",it).apply()}; return MapDataSnapshot(generation,mapHash,"Ready; format ${m.formatVersion} ${if(m is WorldMapManifest.V4) "OpenMapTiles (16 layers)" else "legacy"}",listOf(RuntimeFileInfo(RuntimeFileSlot.SQLITE,files.databaseFile.path,files.databaseFile.length(),WorldMapSetValidator.sha256(files.databaseFile),"Manifest runtime SQLite; integrity checked"),RuntimeFileInfo(RuntimeFileSlot.PMTILES,files.pmtilesFile.path,files.pmtilesFile.length(),mapHash,"PMTiles v3; z${m.minimumZoom}–${m.maximumZoom}"),RuntimeFileInfo(RuntimeFileSlot.MANIFEST,files.manifestFile.path,files.manifestFile.length(),WorldMapSetValidator.sha256(files.manifestFile),"format ${m.formatVersion}; ${m.validationStatus}")),pendingCandidates()) }
+    private fun installedSnapshot():MapDataSnapshot { val m=WorldMapSetValidator.validate(files.manifestFile,files.pmtilesFile,files.databaseFile); val mapHash=WorldMapSetValidator.sha256(files.pmtilesFile); val generation=prefs.getLong("map_data_generation",0L).takeIf{it>0}?:1L.also{prefs.edit().putLong("map_data_generation",it).apply()}; return MapDataSnapshot(generation,mapHash,"Ready; format ${m.formatVersion} ${if(m is WorldMapManifest.V4) "OpenMapTiles (9 layers)" else "legacy"}",listOf(RuntimeFileInfo(RuntimeFileSlot.SQLITE,files.databaseFile.path,files.databaseFile.length(),WorldMapSetValidator.sha256(files.databaseFile),"Manifest runtime SQLite; integrity checked"),RuntimeFileInfo(RuntimeFileSlot.PMTILES,files.pmtilesFile.path,files.pmtilesFile.length(),mapHash,"PMTiles v3; z${m.minimumZoom}Ã¢â‚¬â€œ${m.maximumZoom}"),RuntimeFileInfo(RuntimeFileSlot.MANIFEST,files.manifestFile.path,files.manifestFile.length(),WorldMapSetValidator.sha256(files.manifestFile),"format ${m.formatVersion}; ${m.validationStatus}")),pendingCandidates()) }
     /**
      * The active generation passed the full three-artifact checksum transaction when it was
      * published. The SQLite repository also runs its integrity check at startup. Repeating a
@@ -151,7 +152,7 @@ class WorldMapInstallation(private val files: WorldDatabaseFileManager, private 
         if (files.pmtilesFile.length() != manifest.pmtiles.bytes || files.databaseFile.length() != manifest.runtimeSqlite.bytes) {
             throw WorldDatabaseException("Installed map artifact size does not match the manifest.")
         }
-        val magic = files.pmtilesFile.inputStream().use { it.readNBytes(8) }
+        val magic = files.pmtilesFile.inputStream().use { it.readHeader(8) }
         if (!magic.contentEquals(byteArrayOf(0x50, 0x4d, 0x54, 0x69, 0x6c, 0x65, 0x73, 0x03))) {
             throw WorldDatabaseException("Installed map archive is not PMTiles v3.")
         }
@@ -164,10 +165,10 @@ class WorldMapInstallation(private val files: WorldDatabaseFileManager, private 
         return MapDataSnapshot(
             installationGeneration = generation,
             contentIdentity = mapHash,
-            installationDetail = "Ready; format ${manifest.formatVersion} ${if (manifest is WorldMapManifest.V4) "OpenMapTiles (16 layers)" else "legacy"}",
+            installationDetail = "Ready; format ${manifest.formatVersion} ${if (manifest is WorldMapManifest.V4) "OpenMapTiles (9 layers)" else "legacy"}",
             files = listOf(
                 RuntimeFileInfo(RuntimeFileSlot.SQLITE, files.databaseFile.path, files.databaseFile.length(), sqliteHash, "Manifest runtime SQLite; integrity checked at startup"),
-                RuntimeFileInfo(RuntimeFileSlot.PMTILES, files.pmtilesFile.path, files.pmtilesFile.length(), mapHash, "PMTiles v3; z${manifest.minimumZoom}–${manifest.maximumZoom}; checksum verified at publish"),
+                RuntimeFileInfo(RuntimeFileSlot.PMTILES, files.pmtilesFile.path, files.pmtilesFile.length(), mapHash, "PMTiles v3; z${manifest.minimumZoom}Ã¢â‚¬â€œ${manifest.maximumZoom}; checksum verified at publish"),
                 RuntimeFileInfo(RuntimeFileSlot.MANIFEST, files.manifestFile.path, files.manifestFile.length(), WorldMapSetValidator.sha256(files.manifestFile), "format ${manifest.formatVersion}; ${manifest.validationStatus}"),
             ),
             pending = pendingCandidates(),

@@ -1,61 +1,456 @@
 package com.example.waypoint.core.database.world
 
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteStatement
+import com.example.waypoint.core.geometry.GeographicBounds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.coroutines.coroutineContext
 
-data class SpatialIndexProgress(val layer: String, val processed: Long, val total: Long)
-data class SpatialCandidate(val id: Long, val importance: Double, val type: String? = null, val population: Long? = null)
+data class SpatialIndexProgress(
+    val layer: String,
+    val processed: Long,
+    val total: Long,
+)
 
-/** Rebuildable app-owned index. It never writes to the imported world database. */
-class WorldMapSpatialIndex(private val directory: File) {
-    private val file = File(directory, "world-map-index.sqlite")
-    private val part = File(directory, "world-map-index.sqlite.part")
-    fun isValid(identity: String): Boolean = runCatching { SQLiteDatabase.openDatabase(file.path,null,SQLiteDatabase.OPEN_READONLY).use { db -> db.rawQuery("SELECT value FROM metadata WHERE key='source_identity'",null).use { it.moveToFirst() && it.getString(0)==identity } } }.getOrDefault(false)
-    fun query(layer:String,bounds:com.example.waypoint.core.geometry.GeographicBounds,max:Int): List<SpatialCandidate> {
-        val result=linkedMapOf<Long,SpatialCandidate>(); val epsilon=0.0001
-        SQLiteDatabase.openDatabase(file.path,null,SQLiteDatabase.OPEN_READONLY).use { db -> bounds.longitudeClauses().forEach { lon ->
-            val sql="SELECT r.id,m.importance,m.type,m.population FROM ${layer}_rtree r JOIN ${layer}_meta m ON m.id=r.id WHERE r.min_lon<=? AND r.max_lon>=? AND r.min_lat<=? AND r.max_lat>=? ORDER BY m.importance DESC,r.id LIMIT ?"
-            db.rawQuery(sql,arrayOf((lon.endInclusive+epsilon).toString(),(lon.start-epsilon).toString(),(bounds.north+epsilon).toString(),(bounds.south-epsilon).toString(),max.toString())).use { c-> while(c.moveToNext()){val id=c.getLong(0);if(!result.containsKey(id))result[id]=SpatialCandidate(id,c.getDouble(1),if(c.isNull(2))null else c.getString(2),if(c.isNull(3))null else c.getLong(3))} }
-        }}; return result.values.filter { candidate -> true }.take(max)
-    }
-    suspend fun build(source: File, identity: String, progress: (SpatialIndexProgress) -> Unit) = withContext(Dispatchers.IO) {
-        part.delete(); val index = SQLiteDatabase.openOrCreateDatabase(part, null)
-        try {
-            // journal_mode returns a row on Android SQLite, so it must use rawQuery.
-            index.rawQuery("PRAGMA journal_mode=OFF", null).use { }
-            index.execSQL("PRAGMA synchronous=OFF")
-            index.execSQL("CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
-            var indexType = "rtree"
-            listOf("settlement" to "settlements", "water" to "water_features", "river" to "river_features", "landcover" to "landcover_features").forEach { (name, _) ->
-                val created = runCatching { index.execSQL("CREATE VIRTUAL TABLE ${name}_rtree USING rtree(id,min_lon,max_lon,min_lat,max_lat)") }.isSuccess
-                if (!created) {
-                    indexType = "bbox-btree"
-                    index.execSQL("CREATE TABLE ${name}_rtree(id INTEGER PRIMARY KEY,min_lon REAL NOT NULL,max_lon REAL NOT NULL,min_lat REAL NOT NULL,max_lat REAL NOT NULL)")
-                    index.execSQL("CREATE INDEX ${name}_bbox_lookup ON ${name}_rtree(min_lon,max_lon,min_lat,max_lat)")
+data class SpatialCandidate(
+    val id: Long,
+    val importance: Double,
+    val type: String? = null,
+    val population: Long? = null,
+)
+
+/**
+ * Rebuildable app-owned spatial index.
+ *
+ * The imported semantic database remains read-only.
+ *
+ * Water, rivers, and landcover are rendered from PMTiles and are intentionally
+ * not read from or duplicated from the semantic SQLite database.
+ */
+class WorldMapSpatialIndex(
+    directory: File,
+) {
+    private val file = File(directory, INDEX_FILE_NAME)
+    private val part = File(directory, "$INDEX_FILE_NAME.part")
+
+    fun isValid(identity: String): Boolean = runCatching {
+        SQLiteDatabase.openDatabase(
+            file.path,
+            null,
+            SQLiteDatabase.OPEN_READONLY,
+        ).use { database ->
+            val metadata = database.rawQuery(
+                """
+                SELECT key, value
+                FROM metadata
+                WHERE key IN (
+                    'source_identity',
+                    'schema_version',
+                    'complete'
+                )
+                """.trimIndent(),
+                null,
+            ).use { cursor ->
+                buildMap {
+                    while (cursor.moveToNext()) {
+                        put(
+                            cursor.getString(0),
+                            cursor.getString(1),
+                        )
+                    }
                 }
-                index.execSQL("CREATE TABLE ${name}_meta(id INTEGER PRIMARY KEY, importance REAL NOT NULL, type TEXT, population INTEGER)")
             }
-            SQLiteDatabase.openDatabase(source.path, null, SQLiteDatabase.OPEN_READONLY).use { src ->
-                populate(src,index,"settlement","SELECT id,lon,lon,lat,lat,settlement_type,population FROM settlements",progress)
-                populate(src,index,"water","SELECT id,min_lon,max_lon,min_lat,max_lat,feature_type,NULL FROM water_features",progress)
-                populate(src,index,"river","SELECT id,min_lon,max_lon,min_lat,max_lat,feature_type,NULL FROM river_features",progress)
-                populate(src,index,"landcover","SELECT id,min_lon,max_lon,min_lat,max_lat,feature_type,NULL FROM landcover_features",progress)
+
+            metadata["source_identity"] == identity &&
+                    metadata["schema_version"] == INDEX_SCHEMA_VERSION &&
+                    metadata["complete"] == "true"
+        }
+    }.getOrDefault(false)
+
+    /**
+     * Queries the app-owned settlement index.
+     *
+     * Other visual feature classes are supplied by PMTiles and therefore have
+     * no semantic SQLite spatial-index table.
+     */
+    fun query(
+        layer: String,
+        bounds: GeographicBounds,
+        max: Int,
+    ): List<SpatialCandidate> {
+        if (layer != SETTLEMENT_LAYER || max <= 0) {
+            return emptyList()
+        }
+
+        val results = linkedMapOf<Long, SpatialCandidate>()
+        val epsilon = 0.0001
+
+        SQLiteDatabase.openDatabase(
+            file.path,
+            null,
+            SQLiteDatabase.OPEN_READONLY,
+        ).use { database ->
+            bounds.longitudeClauses().forEach { longitudeRange ->
+                val sql = """
+                    SELECT
+                        r.id,
+                        m.importance,
+                        m.type,
+                        m.population
+                    FROM settlement_rtree AS r
+                    JOIN settlement_meta AS m
+                        ON m.id = r.id
+                    WHERE r.min_lon <= ?
+                      AND r.max_lon >= ?
+                      AND r.min_lat <= ?
+                      AND r.max_lat >= ?
+                    ORDER BY
+                        m.importance DESC,
+                        r.id
+                    LIMIT ?
+                """.trimIndent()
+
+                val arguments = arrayOf(
+                    (longitudeRange.endInclusive + epsilon).toString(),
+                    (longitudeRange.start - epsilon).toString(),
+                    (bounds.north + epsilon).toString(),
+                    (bounds.south - epsilon).toString(),
+                    max.toString(),
+                )
+
+                database.rawQuery(sql, arguments).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+
+                        if (id !in results) {
+                            results[id] = SpatialCandidate(
+                                id = id,
+                                importance = cursor.getDouble(1),
+                                type = cursor.getStringOrNull(2),
+                                population = cursor.getLongOrNull(3),
+                            )
+                        }
+                    }
+                }
             }
-            index.execSQL("INSERT INTO metadata VALUES('schema_version','2')"); index.execSQL("INSERT INTO metadata VALUES('source_identity',?)", arrayOf(identity)); index.execSQL("INSERT INTO metadata VALUES('index_type',?)", arrayOf(indexType)); index.execSQL("INSERT INTO metadata VALUES('complete','true')")
-        } finally { index.close() }
-        if (file.exists()) file.delete(); if (!part.renameTo(file)) throw WorldDatabaseException("Could not finalize map spatial index.")
+        }
+
+        return results.values.take(max)
     }
-    private suspend fun populate(src: SQLiteDatabase, index: SQLiteDatabase, name: String, sql: String, progress: (SpatialIndexProgress)->Unit) {
-        val sourceTable = if(name=="settlement") "settlements" else name+"_features"
-        val total = src.rawQuery("SELECT COUNT(*) FROM $sourceTable", null).use { cursor -> cursor.moveToFirst(); cursor.getLong(0) }
-        val r=index.compileStatement("INSERT INTO ${name}_rtree VALUES(?,?,?,?,?)"); val m=index.compileStatement("INSERT INTO ${name}_meta VALUES(?,?,?,?)")
-        var n=0L; index.beginTransaction(); try { src.rawQuery(sql,null).use { c -> while(c.moveToNext()){ coroutineContext.ensureActive(); val w=c.getDouble(1); val e=c.getDouble(2); val s=c.getDouble(3); val north=c.getDouble(4); val importance=if(name=="settlement") (c.getLongOrNull(6)?:0L).toDouble() else (e-w)*(north-s); bind(r,c.getLong(0),w,e,s,north); r.executeInsert(); m.clearBindings();m.bindLong(1,c.getLong(0));m.bindDouble(2,importance); if(c.isNull(5))m.bindNull(3) else m.bindString(3,c.getString(5)); if(c.isNull(6))m.bindNull(4) else m.bindLong(4,c.getLong(6));m.executeInsert(); n++; if(n%10_000==0L){progress(SpatialIndexProgress(name,n,total));index.setTransactionSuccessful();index.endTransaction();index.beginTransaction()} } };index.setTransactionSuccessful() } finally { index.endTransaction(); r.close();m.close() }
+
+    suspend fun build(
+        source: File,
+        identity: String,
+        progress: (SpatialIndexProgress) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        if (part.exists() && !part.delete()) {
+            throw WorldDatabaseException(
+                "Could not remove the unfinished map spatial index.",
+            )
+        }
+
+        val index = SQLiteDatabase.openOrCreateDatabase(part, null)
+
+        try {
+            // journal_mode returns a row on Android SQLite, so use rawQuery.
+            index.rawQuery(
+                "PRAGMA journal_mode=OFF",
+                null,
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)
+                }
+            }
+
+            index.execSQL("PRAGMA synchronous=OFF")
+
+            index.execSQL(
+                """
+                CREATE TABLE metadata(
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """.trimIndent(),
+            )
+
+            val indexType = createSettlementIndexTables(index)
+
+            SQLiteDatabase.openDatabase(
+                source.path,
+                null,
+                SQLiteDatabase.OPEN_READONLY,
+            ).use { sourceDatabase ->
+                populateSettlements(
+                    source = sourceDatabase,
+                    index = index,
+                    progress = progress,
+                )
+            }
+
+            index.execSQL(
+                "INSERT INTO metadata(key, value) VALUES(?, ?)",
+                arrayOf("schema_version", INDEX_SCHEMA_VERSION),
+            )
+            index.execSQL(
+                "INSERT INTO metadata(key, value) VALUES(?, ?)",
+                arrayOf("source_identity", identity),
+            )
+            index.execSQL(
+                "INSERT INTO metadata(key, value) VALUES(?, ?)",
+                arrayOf("index_type", indexType),
+            )
+            index.execSQL(
+                "INSERT INTO metadata(key, value) VALUES(?, ?)",
+                arrayOf("complete", "true"),
+            )
+        } catch (error: Exception) {
+            part.delete()
+            throw error
+        } finally {
+            index.close()
+        }
+
+        if (file.exists() && !file.delete()) {
+            part.delete()
+            throw WorldDatabaseException(
+                "Could not replace the previous map spatial index.",
+            )
+        }
+
+        if (!part.renameTo(file)) {
+            part.delete()
+            throw WorldDatabaseException(
+                "Could not finalize map spatial index.",
+            )
+        }
     }
-    private fun bind(s:SQLiteStatement,id:Long,w:Double,e:Double,south:Double,north:Double){s.clearBindings();s.bindLong(1,id);s.bindDouble(2,w);s.bindDouble(3,e);s.bindDouble(4,south);s.bindDouble(5,north)}
+
+    private fun createSettlementIndexTables(
+        index: SQLiteDatabase,
+    ): String {
+        val rtreeCreated = runCatching {
+            index.execSQL(
+                """
+                CREATE VIRTUAL TABLE settlement_rtree
+                USING rtree(
+                    id,
+                    min_lon,
+                    max_lon,
+                    min_lat,
+                    max_lat
+                )
+                """.trimIndent(),
+            )
+        }.isSuccess
+
+        val indexType = if (rtreeCreated) {
+            "rtree"
+        } else {
+            index.execSQL(
+                """
+                CREATE TABLE settlement_rtree(
+                    id INTEGER PRIMARY KEY,
+                    min_lon REAL NOT NULL,
+                    max_lon REAL NOT NULL,
+                    min_lat REAL NOT NULL,
+                    max_lat REAL NOT NULL
+                )
+                """.trimIndent(),
+            )
+
+            index.execSQL(
+                """
+                CREATE INDEX settlement_bbox_lookup
+                ON settlement_rtree(
+                    min_lon,
+                    max_lon,
+                    min_lat,
+                    max_lat
+                )
+                """.trimIndent(),
+            )
+
+            "bbox-btree"
+        }
+
+        index.execSQL(
+            """
+            CREATE TABLE settlement_meta(
+                id INTEGER PRIMARY KEY,
+                importance REAL NOT NULL,
+                type TEXT,
+                population INTEGER
+            )
+            """.trimIndent(),
+        )
+
+        return indexType
+    }
+
+    private suspend fun populateSettlements(
+        source: SQLiteDatabase,
+        index: SQLiteDatabase,
+        progress: (SpatialIndexProgress) -> Unit,
+    ) {
+        val total = source.rawQuery(
+            "SELECT COUNT(*) FROM settlements",
+            null,
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                cursor.getLong(0)
+            } else {
+                0L
+            }
+        }
+
+        val spatialInsert = index.compileStatement(
+            """
+            INSERT INTO settlement_rtree(
+                id,
+                min_lon,
+                max_lon,
+                min_lat,
+                max_lat
+            )
+            VALUES(?, ?, ?, ?, ?)
+            """.trimIndent(),
+        )
+
+        val metadataInsert = index.compileStatement(
+            """
+            INSERT INTO settlement_meta(
+                id,
+                importance,
+                type,
+                population
+            )
+            VALUES(?, ?, ?, ?)
+            """.trimIndent(),
+        )
+
+        var processed = 0L
+
+        index.beginTransaction()
+
+        try {
+            source.rawQuery(
+                """
+                SELECT
+                    id,
+                    lon,
+                    lon,
+                    lat,
+                    lat,
+                    settlement_type,
+                    population
+                FROM settlements
+                """.trimIndent(),
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    coroutineContext.ensureActive()
+
+                    val id = cursor.getLong(0)
+                    val west = cursor.getDouble(1)
+                    val east = cursor.getDouble(2)
+                    val south = cursor.getDouble(3)
+                    val north = cursor.getDouble(4)
+                    val type = cursor.getStringOrNull(5)
+                    val population = cursor.getLongOrNull(6)
+                    val importance = (population ?: 0L).toDouble()
+
+                    bindSpatialRow(
+                        statement = spatialInsert,
+                        id = id,
+                        west = west,
+                        east = east,
+                        south = south,
+                        north = north,
+                    )
+                    spatialInsert.executeInsert()
+
+                    metadataInsert.clearBindings()
+                    metadataInsert.bindLong(1, id)
+                    metadataInsert.bindDouble(2, importance)
+
+                    if (type == null) {
+                        metadataInsert.bindNull(3)
+                    } else {
+                        metadataInsert.bindString(3, type)
+                    }
+
+                    if (population == null) {
+                        metadataInsert.bindNull(4)
+                    } else {
+                        metadataInsert.bindLong(4, population)
+                    }
+
+                    metadataInsert.executeInsert()
+
+                    processed += 1L
+
+                    if (processed % PROGRESS_INTERVAL == 0L) {
+                        progress(
+                            SpatialIndexProgress(
+                                layer = SETTLEMENT_LAYER,
+                                processed = processed,
+                                total = total,
+                            ),
+                        )
+
+                        index.setTransactionSuccessful()
+                        index.endTransaction()
+                        index.beginTransaction()
+                    }
+                }
+            }
+
+            index.setTransactionSuccessful()
+        } finally {
+            index.endTransaction()
+            spatialInsert.close()
+            metadataInsert.close()
+        }
+
+        progress(
+            SpatialIndexProgress(
+                layer = SETTLEMENT_LAYER,
+                processed = processed,
+                total = total,
+            ),
+        )
+    }
+
+    private fun bindSpatialRow(
+        statement: SQLiteStatement,
+        id: Long,
+        west: Double,
+        east: Double,
+        south: Double,
+        north: Double,
+    ) {
+        statement.clearBindings()
+        statement.bindLong(1, id)
+        statement.bindDouble(2, west)
+        statement.bindDouble(3, east)
+        statement.bindDouble(4, south)
+        statement.bindDouble(5, north)
+    }
+
+    private companion object {
+        const val INDEX_FILE_NAME = "world-map-index.sqlite"
+        const val INDEX_SCHEMA_VERSION = "3"
+        const val SETTLEMENT_LAYER = "settlement"
+        const val PROGRESS_INTERVAL = 10_000L
+    }
 }
-private fun android.database.Cursor.getLongOrNull(i:Int):Long?=if(isNull(i))null else getLong(i)
+
+private fun Cursor.getStringOrNull(index: Int): String? =
+    if (isNull(index)) null else getString(index)
+
+private fun Cursor.getLongOrNull(index: Int): Long? =
+    if (isNull(index)) null else getLong(index)

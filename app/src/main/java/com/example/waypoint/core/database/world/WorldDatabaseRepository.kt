@@ -38,8 +38,8 @@ class WorldDatabaseRepository(
         // publication. Cold start only needs a structural, read-only contract check; repeating
         // integrity_check + quick_check on every launch delays the offline map substantially.
         // A proposed replacement still runs the full validator in WorldMapSetValidator.
-        runCatching { validator.validate(file, format4 = format4, fullIntegrity = false) }.fold(
-            onSuccess = { ready(file, it).also { if (!files.hasPmtilesSet()) ensureSpatial(file) } },
+        runCatching { validator.validate(file, fullIntegrity = false) }.fold(
+            onSuccess = { ready(file, it).also { ensureSpatial(file) } },
             onFailure = { _startup.value = WorldDatabaseStartup.ExistingDatabaseInvalid(it.message ?: "Installed database is invalid."); null },
         )
     }

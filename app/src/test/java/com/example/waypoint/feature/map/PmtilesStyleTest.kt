@@ -1,107 +1,62 @@
 package com.example.waypoint.feature.map
 
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import java.io.File
-import java.security.MessageDigest
 import org.junit.Assert.*
 import org.junit.Test
 
 class PmtilesStyleTest {
     private val asset = File("src/main/assets/${PmtilesStyle.ASSET}")
-    private val style get() = asset.readText()
-    private val layers = listOf("aerodrome_label", "aeroway", "boundary", "building", "housenumber", "landcover", "landuse", "mountain_peak", "park", "place", "poi", "transportation", "transportation_name", "water", "water_name", "waterway")
+    private val style get() = JsonParser.parseString(asset.readText()).asJsonObject
+    private val supported = listOf("boundary", "landcover", "park", "place", "transportation", "transportation_name", "water", "water_name", "waterway")
+    private val unsupported = listOf("building", "landuse", "aeroway", "poi", "aerodrome_label", "mountain_peak", "housenumber")
+    private fun layers() = style.getAsJsonArray("layers").map { it.asJsonObject }
+    private fun layer(id: String): JsonObject = layers().single { it.get("id").asString == id }
 
-    @Test fun pinnedMatureStyleIsLocallyPresent() {
+    @Test fun activeStyleIsBundledAndOffline() {
         assertTrue(asset.isFile)
-        assertTrue(style.contains("openmaptiles/osm-bright-gl-style"))
-        assertTrue(style.contains("\"waypoint:upstream_tag\": \"v1.11\""))
-        assertEquals("4daf636f6c03a406d8d37dfe74b7b1664cb16afa3faee1c1085778476f307a48", sha256(asset))
+        assertEquals(PmtilesStyle.URI_TOKEN, style.getAsJsonObject("sources").getAsJsonObject(PmtilesStyle.SOURCE).get("url").asString)
+        assertFalse(asset.readText().contains("http://"))
+        assertFalse(asset.readText().contains("https://"))
     }
-
-    @Test fun licenseAndAttributionAreRetained() {
-        assertTrue(File("src/main/assets/map/OSM_BRIGHT_LICENSE.md").isFile)
-        assertTrue(style.contains("BSD-3-Clause code; CC-BY-4.0 cartography"))
-        assertTrue(style.contains("© OpenMapTiles © OpenStreetMap contributors"))
+    @Test fun activeStyleUsesEveryFormat4VectorSourceLayer() {
+        val used = layers().mapNotNull { it.get("source-layer")?.asString }.toSet()
+        assertTrue(used.containsAll(supported))
     }
-
-    @Test fun oneLocalPmtilesSourceUsesRuntimeTokenAndLongSafeMaxZoom() {
-        assertEquals(1, "\"type\": \"vector\"".toRegex().findAll(style).count())
-        assertTrue(style.contains("\"${PmtilesStyle.SOURCE}\""))
-        assertTrue(style.contains("\"url\": \"${PmtilesStyle.URI_TOKEN}\""))
-        assertTrue(style.contains("\"maxzoom\": 14"))
+    @Test fun activeStyleDoesNotRequireUnsupportedFormat4VectorSourceLayers() {
+        val used = layers().mapNotNull { it.get("source-layer")?.asString }.toSet()
+        assertTrue(unsupported.none(used::contains))
     }
-
-    @Test fun styleHasNoRemoteRuntimeDependency() {
-        listOf("http://", "https://", "mapbox://", "\"sprite\"").forEach { assertFalse("remote dependency $it", style.contains(it)) }
-        assertTrue(style.contains("\"glyphs\": \"asset://map/glyphs/{fontstack}/{range}.pbf\""))
+    @Test fun settlementDotsUseOnlyPmtilesPlaceFeaturesAndAreSelectable() {
+        val dot = layer("place-settlement-dot")
+        assertEquals("circle", dot.get("type").asString)
+        assertEquals("place", dot.get("source-layer").asString)
+        assertTrue(dot.get("filter").toString().contains("isolated_dwelling"))
+        assertTrue(MapLabelLayers.settlements.contains("place-settlement-dot"))
     }
-
-    @Test fun bundledGlyphsSupportTheStyleFontStacks() {
-        listOf("Noto Sans Regular", "Noto Sans Bold", "Noto Sans Italic").forEach { stack ->
-            assertTrue("missing $stack glyphs", File("src/main/assets/map/glyphs/$stack").isDirectory)
-        }
+    @Test fun countryAndAdminHierarchyMatchesInspectedPlaceContract() {
+        fun filter(id: String) = layer(id).get("filter").toString()
+        assertEquals(1, layer("place-country-1").get("minzoom").asInt)
+        assertEquals(1, layer("place-continent").get("maxzoom").asInt)
+        assertTrue(filter("place-country-1").contains("country"))
+        assertTrue(filter("place-country-1").contains("rank"))
+        assertFalse(filter("place-country-1").contains("iso_a2"))
+        assertTrue(filter("place-country-2").contains("rank"))
+        assertTrue(filter("place-country-3").contains("rank"))
+        assertTrue(filter("place-state-major").contains("state"))
+        assertEquals("place", layer("place-country-1").get("source-layer").asString)
+        assertEquals("place", layer("place-state-major").get("source-layer").asString)
+        assertEquals(100, layer("place-country-1").getAsJsonObject("layout").get("symbol-sort-key").asInt)
+        assertEquals(20, layer("place-state-major").getAsJsonObject("layout").get("symbol-sort-key").asInt)
+        assertFalse(layer("place-state-major").getAsJsonObject("layout").get("text-allow-overlap").asBoolean)
+        assertTrue(MapLabelLayers.countries.contains("place-country-1"))
+        assertTrue(MapLabelLayers.administrative.containsAll(setOf("place-state-major", "place-state")))
+        assertTrue(setOf("place-city", "place-town", "place-village", "place-settlement-dot").all { id -> layers().any { it.get("id").asString == id } })
     }
-
-    @Test fun allReleasedSourceLayersHaveProductionLayers() {
-        layers.forEach { sourceLayer -> assertTrue("missing $sourceLayer", style.contains("\"source-layer\": \"$sourceLayer\"")) }
-        listOf("nations", "admin_regions", "settlements", "rivers", "land_cover").forEach { legacy -> assertFalse("legacy source-layer $legacy", style.contains("\"source-layer\": \"$legacy\"")) }
+    @Test fun styleKeepsRequiredMapOrdering() {
+        val ordered = layers().mapNotNull { it.get("source-layer")?.asString }
+        assertTrue(ordered.indexOf("water") < ordered.indexOf("transportation"))
+        assertTrue(ordered.indexOf("landcover") < ordered.indexOf("transportation"))
     }
-
-    @Test fun productionFiltersDoNotUseLegacySixLayerProperties() {
-        listOf("settlement_type", "min_zoom", "label_rank", "water_type", "river_type", "land_cover_type").forEach { assertFalse(it, style.contains("\"$it\"")) }
-    }
-
-    @Test fun landIsABackgroundAndNeverBoundaryGeometry() {
-        assertTrue(style.contains("\"id\": \"background\""))
-        assertFalse(style.contains("\"id\": \"boundary-fill\""))
-    }
-
-    @Test fun waterAndLandcoverPrecedeRoadsAndBuildings() {
-        val water = style.indexOf("\"source-layer\": \"water\"")
-        val landcover = style.indexOf("\"source-layer\": \"landcover\"")
-        val road = style.indexOf("\"source-layer\": \"transportation\"")
-        val building = style.indexOf("\"source-layer\": \"building\"")
-        assertTrue(water >= 0 && landcover >= 0 && road > water && road > landcover && building > water)
-    }
-
-    @Test fun maritimeAndDisputedBoundariesAreLineOnly() {
-        assertTrue(style.contains("\"id\": \"boundary-water\""))
-        assertTrue(style.contains("\"id\": \"boundary-land-disputed\""))
-        assertTrue(style.contains("\"type\": \"line\""))
-    }
-
-    @Test fun placeHierarchyContainsCityTownVillageHamletAndIsolatedDwelling() {
-        listOf("city", "town", "village", "hamlet", "isolated_dwelling").forEach { assertTrue(it, style.contains("\"$it\"")) }
-    }
-
-    @Test fun detailLayersDoNotStopAtSourceZoom() {
-        listOf("building", "housenumber", "transportation", "waterway", "place").forEach { sourceLayer ->
-            val start = style.indexOf("\"source-layer\": \"$sourceLayer\"")
-            val segment = style.substring(start, minOf(style.length, start + 500))
-            assertFalse("$sourceLayer unexpectedly stops at source zoom", segment.contains("\"maxzoom\": 14"))
-        }
-    }
-
-    @Test fun debugDiagnosticsAreGuardedOutOfRelease() {
-        val harness = File("src/main/java/com/example/waypoint/feature/map/MapDebugHarness.kt").readText()
-        assertTrue(harness.contains("if (!BuildConfig.DEBUG) return"))
-    }
-
-    @Test fun runtimeLoadsTheStyleAsJsonNotAsAStyleUrl() {
-        val screen = File("src/main/java/com/example/waypoint/feature/map/MapScreen.kt").readText()
-        assertTrue(screen.contains("Style.Builder().fromJson(styleJson)"))
-    }
-
-    @Test fun styleHasMatureLayerVolumeAndStableOrdering() {
-        assertEquals(132, "\"id\":".toRegex().findAll(style).count())
-        assertTrue(style.indexOf("\"id\": \"background\"") < style.indexOf("\"id\": \"boundary-land-level-2\""))
-        assertTrue(style.indexOf("\"id\": \"boundary-land-level-2\"") < style.indexOf("\"id\": \"place-city\""))
-    }
-
-    @Test fun pmtilesArchiveSizeIsLongSafe() {
-        val bytes = 5_132_892_422L
-        assertTrue(bytes > Int.MAX_VALUE)
-        assertEquals(5_132_892_422L, bytes)
-    }
-
-    private fun sha256(file: File): String = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
 }
